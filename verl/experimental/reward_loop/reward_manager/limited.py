@@ -15,6 +15,9 @@
 import asyncio
 import inspect
 import logging
+import threading
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
 
 from omegaconf import DictConfig
 from transformers import AutoTokenizer
@@ -362,8 +365,42 @@ class RateLimitedRewardManager(RewardManagerBase):
         self.reward_model_tokenizer = reward_model_tokenizer
         self.timeout = config.reward.get("timeout", 300.0)
 
+    @asynccontextmanager
+    async def _score_slot(self) -> AsyncIterator[Callable]:
+        """Limit in-flight scores, including synchronous calls that outlive their callers."""
+        semaphore = self._semaphore
+        if self.is_async_reward_score:
+            async with semaphore:
+                yield self.compute_score
+            return
+
+        # A timeout can race with the executor starting the job. Only the side
+        # that claims the pending call is responsible for releasing its slot.
+        lock = threading.Lock()
+        pending = True
+
+        def run(**kwargs):
+            nonlocal pending
+            with lock:
+                if not pending:
+                    return
+                pending = False
+            try:
+                return self.compute_score(**kwargs)
+            finally:
+                self.loop.call_soon_threadsafe(semaphore.release)
+
+        await semaphore.acquire()
+        try:
+            yield run
+        finally:
+            with lock:
+                if pending:  # Submission failed or the caller left before the worker started.
+                    pending = False
+                    semaphore.release()
+
     async def _compute_reward(
-        self, data_source: str, solution_str: str, ground_truth: str, extra_info: dict
+        self, compute_score: Callable, data_source: str, solution_str: str, ground_truth: str, extra_info: dict
     ) -> dict | float:
         extra_reward_kwargs = (
             {
@@ -374,7 +411,7 @@ class RateLimitedRewardManager(RewardManagerBase):
             else {}
         )
         if self.is_async_reward_score:
-            return await self.compute_score(
+            return await compute_score(
                 data_source=data_source,
                 solution_str=solution_str,
                 ground_truth=ground_truth,
@@ -384,7 +421,7 @@ class RateLimitedRewardManager(RewardManagerBase):
         else:
             return await self.loop.run_in_executor(
                 None,
-                lambda: self.compute_score(
+                lambda: compute_score(
                     data_source=data_source,
                     solution_str=solution_str,
                     ground_truth=ground_truth,
@@ -423,10 +460,11 @@ class RateLimitedRewardManager(RewardManagerBase):
             estimated_tokens = self._estimated_tokens_per_request
             await self._tpm_limiter.acquire(estimated_tokens)
 
-        async with self._semaphore:
+        async with self._score_slot() as compute_score:
             try:
                 result = await asyncio.wait_for(
                     self._compute_reward(
+                        compute_score,
                         data_source=data_source,
                         solution_str=response_str,
                         ground_truth=ground_truth,

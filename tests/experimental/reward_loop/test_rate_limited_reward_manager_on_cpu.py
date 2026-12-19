@@ -14,7 +14,10 @@
 
 import asyncio
 import os.path
+import threading
 import time
+from functools import partial
+from unittest.mock import Mock
 
 import numpy as np
 import pytest
@@ -165,6 +168,13 @@ class TestRateLimitedRewardManager:
         """Load a simple tokenizer for testing."""
         return AutoTokenizer.from_pretrained(os.path.expanduser("~/models/Qwen/Qwen2.5-0.5B-Instruct"))
 
+    @pytest.fixture
+    def sync_score_input(self):
+        tokenizer = Mock()
+        tokenizer.encode.return_value = [1]
+        tokenizer.decode.return_value = "answer"
+        return tokenizer, create_test_data_proto(tokenizer, "answer", "answer")
+
     @pytest.mark.asyncio
     async def test_basic_reward_computation(self, tokenizer):
         """Test basic reward computation without rate limiting."""
@@ -310,6 +320,69 @@ class TestRateLimitedRewardManager:
         assert result["reward_score"] == 0.0
         assert result["reward_extra_info"].get("timeout") is True
         assert result["reward_extra_info"].get("acc") == 0.0
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("cancel", [False, True], ids=["timeout", "cancel"])
+    async def test_sync_scorer_holds_slot_until_worker_finishes(self, sync_score_input, cancel):
+        tokenizer, data = sync_score_input
+        loop = asyncio.get_running_loop()
+        started = asyncio.Event()
+        release = threading.Event()
+
+        def score(**kwargs):
+            loop.call_soon_threadsafe(started.set)
+            assert release.wait(timeout=10)
+            return 1.0
+
+        config = DictConfig({"reward": {"max_concurrent": 1, "timeout": 5.0 if cancel else 0.1}})
+        manager = RateLimitedRewardManager(config, tokenizer, score)
+
+        first = asyncio.create_task(manager.run_single(data))
+        try:
+            await asyncio.wait_for(started.wait(), timeout=5)
+            if cancel:
+                first.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await first
+            else:
+                result = await asyncio.wait_for(first, timeout=5)
+                assert result["reward_score"] == 0.0
+                assert result["reward_extra_info"]["timeout"] is True
+
+            # The caller has returned, but the scoring thread still occupies the only slot.
+            assert manager._semaphore.locked()
+        finally:
+            release.set()
+
+        result = await asyncio.wait_for(manager.run_single(data), timeout=5)
+        assert result["reward_score"] == 1.0
+
+    @pytest.mark.asyncio
+    async def test_queued_sync_scorer_is_skipped_after_timeout(self, sync_score_input, monkeypatch):
+        tokenizer, data = sync_score_input
+        score = Mock(return_value=1.0)
+        config = DictConfig({"reward": {"max_concurrent": 1, "timeout": 0.1}})
+        manager = RateLimitedRewardManager(config, tokenizer, score)
+        loop = asyncio.get_running_loop()
+        submit = loop.run_in_executor
+        queued = []
+
+        def delay_score(executor, fn, *args):
+            if not tokenizer.decode.called:
+                return submit(executor, fn, *args)
+            queued.append(partial(fn, *args))
+            return loop.create_future()
+
+        monkeypatch.setattr(loop, "run_in_executor", delay_score)
+        result = await asyncio.wait_for(manager.run_single(data), timeout=5)
+        assert result["reward_extra_info"]["timeout"] is True
+        assert not manager._semaphore.locked()
+
+        # An executor can have dequeued the work just before cancellation reaches it.
+        # Even if the worker starts now, the expired request must not call the scorer.
+        (work,) = queued
+        await submit(None, work)
+        score.assert_not_called()
 
     @pytest.mark.asyncio
     async def test_error_handling(self, tokenizer):

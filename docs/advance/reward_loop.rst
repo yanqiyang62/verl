@@ -5,7 +5,7 @@ Reward Loop
 
 Author: `Yuyang Ding <https://yyding1.github.io>`_
 
-Last updated: 2/10/2026.
+Last updated: 12/19/2026.
 
 Introduction
 ------------
@@ -138,6 +138,11 @@ The ``RewardManager`` maintains a reward function and defines its computation lo
 - **gdpo**: GDPO multi-reward implementation.
 - **rate_limited**: Restricts the concurrency and rate of the reward function, useful when external API calls are rate-limited.
 - **remote**: Runs in a separate process, effective for CPU-intensive tasks such as ``Math-Verify``.
+
+With ``rate_limited``, a synchronous scoring function that has already started keeps its
+``max_concurrent`` slot until it returns or raises, even if the caller times out or cancels.
+Set a timeout on the scoring function's own network requests so a stalled service cannot
+hold a slot indefinitely.
 
 Users can also customize their own ``RewardManager``, inheriting from ``RewardManagerBase``, and implementing the ``run_single`` function.
 
